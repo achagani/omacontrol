@@ -325,10 +325,10 @@ option back to `true` to bring that part of the badge back.
 ## Languages
 
 The window follows the language you picked for Omarchy and changes with it, no
-restart needed. It speaks English, Spanish, French and Simplified Chinese; any
-other language shows English, and so does a string a translation is missing.
-Omarchy has had languages since 4.5, and on an older one the window is in
-English.
+restart needed. It speaks English, Spanish, French, Brazilian Portuguese and
+Simplified Chinese; any other language shows English, and so does a string a
+translation is missing. Omarchy has had languages since 4.5, and on an older
+one the window is in English.
 
 Adding a language is one file. Copy `i18n/en.json` to `i18n/<code>.json`, using
 a code from Omarchy's list (or its base: `es` covers every Spanish), translate
