@@ -498,7 +498,7 @@
   "overview.dictation": "Ditado",
   "overview.fetched": "obtido %1",
   "overview.idleInhibited": "Inatividade bloqueada",
-  "overview.idlesNormally": "Ocioso e bloqueia normalmente",
+  "overview.idlesNormally": "Fica inativo e bloqueia normalmente",
   "overview.kernelMayNotFit": "Uma atualização do kernel pode não caber.",
   "overview.markAllAsRead": "Marcar tudo como lido",
   "overview.mirrorsChecked": "Espelhos verificados %1",
