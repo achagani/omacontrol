@@ -86,7 +86,7 @@ widgets sit left, centre and right — moved, added, disabled and spaced out.
 <a href="docs/screenshots/windows.png"><img src="docs/screenshots/windows.png" alt="Windows page, on the general settings"></a><br>
 <b>Windows</b><br>
 Gaps, borders, rounding, snapping, opacity, dimming and animations. The
-tiling layout — dwindle, master or scrolling — and how each one splits. And
+layout — dwindle, master, scrolling or floating — and how each one splits. And
 window groups: the tab bar's height, titles, rounding and gradients.
 </td>
 </tr>
@@ -149,8 +149,9 @@ at on battery and plugged in.
 <td width="50%" valign="top">
 <a href="docs/screenshots/idle-and-lock.png"><img src="docs/screenshots/idle-and-lock.png" alt="Idle and Lock page"></a><br>
 <b>Idle & Lock</b><br>
-How long before the screensaver starts and the screen locks, and the
-animation shown at start-up and while unlocking.
+How long before the screensaver starts and the screen locks. Before Omarchy
+4.6, also the animation shown at start-up and while unlocking; since then it
+follows the theme.
 </td>
 </tr>
 <tr>
