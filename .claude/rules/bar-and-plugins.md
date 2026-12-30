@@ -32,10 +32,12 @@ carry its own.
 The shell tears services down on `reloadPlugins()` as well as widgets, so the
 Plugins page's summon-back dance below is still needed.
 
-## The count on the gear
+## The badge on the gear
 
-The gear carries a badge counting which of the Overview page's switches are
-on — night light, do not disturb, stay awake — and its tooltip names them.
+The gear carries the icon of each of the Overview page's switches that is on —
+night light, do not disturb, stay awake — layered when there are several, and
+its tooltip names them. Both draw from `ui/switches.js`, so the badge is the
+tile's own icon.
 With no network at all the badge shows Wi-Fi-off instead, and a click opens
 the window on the Network page. "No network" is NetworkManager's overall
 state, not the Wi-Fi radio's: a docked laptop on a cable has no Wi-Fi and is
@@ -59,9 +61,14 @@ the whole bar or declares itself a clone of `omarchy.indicators`;
 clone would be untrue, so `Service.qml` runs `overview watch`
 instead: one watcher however many bars there are, running only while a gear
 has said it is there. Stay awake and do not disturb are files under
-`~/.local/state/omarchy`, `nmcli monitor` reports the connection and UPower
-the batteries, so those wake it at once; night light has no file behind it, so
-the switches are asked again every minute.
+`~/.local/state/omarchy` (`indicators/stay-awake`, `notifications/quiet.json`),
+`nmcli monitor` reports the connection and UPower the batteries, so those wake
+it at once. Night light has no file behind it, so its temperature alone is
+asked for every two seconds, and the switches are read when it moves. Everything
+is asked again every minute as well, which is what hid it when Omarchy moved
+the do-not-disturb file: the badge still followed, up to a minute late. Time
+each switch on its own after an Omarchy update, since one that does wake the
+watcher brings the others with it.
 
 **Each part is asked only for its own reason.** The watcher runs for as long
 as the bar does, and a read of everything is some fifty processes. It once
@@ -73,11 +80,11 @@ from Quickshell), the connection is asked only when NetworkManager says it
 moved, and each part keeps its own clock. Before relying on how often a
 system service signals, capture it: the old comment said "about once a
 minute", and nobody had looked. Dictation is neither
-counted nor a switch on the page: it is on only while someone is speaking,
+on the badge nor a switch on the page: it is on only while someone is speaking,
 and the bar shows its own mark then.
 
 Each of the three can be turned off on **OmaControl → Settings** — the
-count, the network mark, and the two battery marks together — because the bar
+switches, the network mark, and the two battery marks together — because the bar
 may already say it. They are keys of the gear's own layout entry
 (`showActiveSwitchCount`, `showNetworkWarning`, `showBatteryWarnings`), so
 `omarchy bar set` reaches them too. A mark switched off also stops sending the
