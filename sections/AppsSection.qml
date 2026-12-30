@@ -3,6 +3,7 @@ import QtQuick
 import qs.Commons
 import qs.Ui
 import "../ui" as Ui
+import "../ui/fuzzy.js" as Fuzzy
 
 // Injected by the window when the page is loaded: the state every
 // row reads, and the calls every control makes.
@@ -21,7 +22,8 @@ Ui.SectionBody {
 
   readonly property var items: app.apps !== undefined && app.apps !== null ? app.apps : []
 
-  property int selectedApp: -1
+  // By class and not by row, since a filter moves the rows.
+  property string selectedClass: ""
 
   // The one application being looked at, by window class. Empty is the list.
   //
@@ -30,6 +32,11 @@ Ui.SectionBody {
   // lose the row they came from. Opening the application instead gives the
   // settings the whole page, which is the shape every other page here has.
   property string openClass: ""
+
+  function openRow(index) {
+    selectedClass = String(shown[index].class)
+    openClass = selectedClass
+  }
 
   readonly property var openApp: {
     for (let i = 0; i < items.length; i++)
@@ -75,10 +82,49 @@ Ui.SectionBody {
   readonly property var displays: (app.monitors !== undefined ? app.monitors : [])
     .filter(function(m) { return m.connected !== false })
 
-  // Every application, always. A filter over a list this shape was three
-  // chips to say what one glance down the table already says.
-  readonly property var shown: items
+  // What the desktop has been told about an application, which is what the
+  // columns of the table say: ten of them among two hundred rows are only
+  // found by reading all two hundred.
+  property string filter: "all"
 
+  function answers(entry, id) {
+    switch (id) {
+    case "login": return entry.autostart === true
+    case "workspace": return entry.workspace !== undefined && entry.workspace !== ""
+    case "role": return entry.roles !== undefined && entry.roles.length > 0
+    case "web":
+    case "tui": return entry.kind === id
+    default: return true
+    }
+  }
+
+  // Each offered while something answers to it: one that can only empty the
+  // table is not a filter.
+  readonly property var filterChips: [
+    { id: "all", title: Ui.Strings.t("apps.filterAll") },
+    { id: "login", title: Ui.Strings.t("apps.filterLogin") },
+    { id: "workspace", title: Ui.Strings.t("apps.filterWorkspace") },
+    { id: "role", title: Ui.Strings.t("apps.filterRole") },
+    { id: "web", title: Ui.Strings.t("apps.filterWeb") },
+    { id: "tui", title: Ui.Strings.t("apps.filterTui") }
+  ].filter(function(chip) {
+    return chip.id === "all" || root.items.some(function(entry) { return root.answers(entry, chip.id) })
+  })
+
+  // The last web app deleted takes its chip with it, and one that is no longer
+  // drawn cannot be pressed again to get out of it.
+  onFilterChipsChanged: {
+    for (let i = 0; i < filterChips.length; i++)
+      if (filterChips[i].id === filter) return
+    filter = "all"
+  }
+
+  // The window's search looks through every application, whatever this page
+  // had been narrowed to.
+  readonly property var shown: app.searching ? items
+    : Fuzzy.filter(appFilter.query,
+                   items.filter(function(entry) { return root.answers(entry, root.filter) }),
+                   function(entry) { return [entry.name, entry.id, entry.class, entry.version] })
 
   // The header is where you are, so on an application it is the application,
   // with the way back beside its name.
@@ -459,6 +505,27 @@ Ui.SectionBody {
     // No heading and no note: the page name says what these are, and the
     // dot explains itself the moment the reader opens a row that has one.
 
+    Ui.FilterField {
+      id: appFilter
+      placeholderText: Ui.Strings.t("apps.filterPlaceholder")
+    }
+
+    Row {
+      spacing: Style.space(8)
+      visible: !root.app.searching && root.filterChips.length > 1
+
+      Repeater {
+        model: root.filterChips
+
+        Ui.Chip {
+          required property var modelData
+          text: modelData.title
+          on: root.filter === modelData.id
+          onClicked: root.filter = modelData.id
+        }
+      }
+    }
+
     Ui.DataTable {
       columns: [
         { title: Ui.Strings.t("apps.application"), weight: 2.6 },
@@ -477,11 +544,11 @@ Ui.SectionBody {
       onRowAction: function(index, id) {
         if (index < 0 || index >= root.shown.length) return
         if (id === "uninstall") { root.askUninstall(root.shown[index]); return }
-        root.selectedApp = index
-        root.openClass = String(root.shown[index].class)
+        root.openRow(index)
       }
-      currentRow: root.selectedApp
-      emptyNote: Ui.Strings.t("apps.lookingForApplications")
+      currentRow: root.shown.findIndex(function(entry) { return String(entry.class) === root.selectedClass })
+      emptyNote: root.items.length === 0 ? Ui.Strings.t("apps.lookingForApplications")
+                                          : Ui.Strings.t("apps.noneMatch")
       rows: {
         var out = []
         for (let i = 0; i < root.shown.length; i++) {
@@ -513,8 +580,7 @@ Ui.SectionBody {
       // go there; the gear says so, and the bin beside it is the only other
       // thing a row can do.
       onActivated: function(index) {
-        root.selectedApp = index
-        if (index >= 0 && index < root.shown.length) root.openClass = String(root.shown[index].class)
+        if (index >= 0 && index < root.shown.length) root.openRow(index)
       }
     }
   }
