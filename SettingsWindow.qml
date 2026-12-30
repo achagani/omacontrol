@@ -1965,6 +1965,24 @@ Item {
     onRunningChanged: if (!running) root.writeFinished()
   }
 
+  // Scale or layout changed from outside this window (SUPER + /, hyprctl, a
+  // config reload): re-read the displays so the page does not show stale ones.
+  Connections {
+    target: Hyprland
+    function onRawEvent(event) {
+      var n = event.name
+      if (n === "configreloaded" || n === "monitoradded" || n === "monitorremoved"
+          || n === "monitoraddedv2" || n === "monitorremovedv2")
+        monitorRefreshTimer.restart()
+    }
+  }
+
+  Timer {
+    id: monitorRefreshTimer
+    interval: 500
+    onTriggered: root.refreshSlices(["monitors"])
+  }
+
   Timer {
     id: settleTimer
     interval: 400

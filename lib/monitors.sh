@@ -125,12 +125,30 @@ monitor_live() {
           | . * 1000000 | round / 1000000
         end;
     (map({ key: (.id | tostring), value: .name }) | from_entries) as $names
+    # Two panels can carry the same description (a dual monitor whose halves
+    # share one EDID). A description is no identity then, so those are filed
+    # under their connector instead, or both would get one rule and overlap.
+    | (map(.description // "") | group_by(.) | map(select(length > 1) | .[0])) as $shared
     | [ .[] | . as $m
       | ([$m.availableModes[]? | sub("Hz$"; "")]
-         | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)) as $modes
+         | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)
+         # A custom mode (one the EDID does not list, e.g. 120 Hz on a display
+         # whose range limit allows it) is still the mode in force. If nothing
+         # listed at this resolution is within half a hertz of what the display
+         # is running, the running mode joins the list, so the picker can show
+         # it and a write keeps it rather than snapping to the nearest listed.
+         | . as $listed
+         | if ($m.width // 0) > 0 and ($m.height // 0) > 0 and ($m.refreshRate // 0) > 0
+              and ([$listed[] | select(startswith("\($m.width)x\($m.height)@"))
+                    | (split("@")[1] | tonumber) - $m.refreshRate | fabs | select(. < 0.5)]
+                   | length) == 0
+           then (($m.refreshRate * 100 | round) as $c
+                 | ($c % 100 | tostring | if length < 2 then "0" + . else . end) as $frac
+                 | [ "\($m.width)x\($m.height)@\($c / 100 | floor).\($frac)" ] + $listed)
+           else $listed end) as $modes
       | ($m.description // "") as $desc
       | { name: $m.name,
-          key: (if $desc == "" then $m.name else "desc:" + $desc end),
+          key: (if $desc == "" or ($shared | index($desc)) then $m.name else "desc:" + $desc end),
           description: $desc,
           disabled: ($m.disabled // false),
           focused: ($m.focused // false),
@@ -311,12 +329,19 @@ monitor_state() {
           refreshRate: $live.refreshRate,
           # What is in force: what was set here, else what their config gives
           # it, else what it is actually running.
-          mode: ($ours.mode // $live.mode // $theirs.mode // "preferred"),
-          scale: ($ours.scale // $live.scale // $theirs.scale // 1),
+          # A display that is on answers with the mode it is running: a rule
+          # the link could not carry leaves the screen on a lower refresh, and
+          # a page quoting the rule would be quoting a wish.
+          mode: (if ($live != null and ($live.disabled | not) and $live.mode != "preferred")
+                 then $live.mode
+                 else ($ours.mode // $theirs.mode // "preferred") end),
+          scale: ((if $live != null and ($live.disabled | not) then $live.scale else null end)
+                  // $ours.scale // $live.scale // $theirs.scale // 1),
           # The rest of a monitor rule, each read the same way: what was set
           # here, else what the display is actually doing. A display that is
           # not here answers only from what we wrote down.
-          transform: (($ours.transform // $live.transform // 0) | tonumber? // 0),
+          transform: (((if $live != null and ($live.disabled | not) then $live.transform else null end)
+                       // $ours.transform // $live.transform // 0) | tonumber? // 0),
           vrr: (($ours.vrr // $live.vrr // 0) | tonumber? // 0),
           hdr: (($ours.hdr // $live.hdr // false) == true),
           mirror: (($ours.mirror // $live.mirror // "") | tostring),
@@ -324,7 +349,8 @@ monitor_state() {
           # the rule rather than about the screen: Hyprland reports a display
           # it was told to turn off as disabled, which is the same answer.
           off: (($ours.disabled // $live.disabled // false) == true),
-          position: ($ours.position // (if $live == null then "" else "\($live.x)x\($live.y)" end)),
+          position: (if $live != null and ($live.disabled | not) then "\($live.x)x\($live.y)"
+                     else ($ours.position // "") end),
           # What the display can do, rather than what it is doing. Both come
           # off its EDID, and neither is worth a control when the answer is no.
           hdrCapable: ((($edid[$live.name // ""] // {}).hdrCapable // false) == true),
@@ -416,13 +442,45 @@ monitor_mode_supported() {
   jq -e --arg m "$mode" '.modes | index($m) != null' <<<"$found" >/dev/null
 }
 
-monitor_set() {
+# One display, one rule. A screen that could not be told apart when it was set
+# up (both halves of a dual panel answering with the same EDID) is filed under
+# its connector; once it answers with its own serial it is filed under that,
+# and the connector entry is left behind holding the old mode and position.
+# It was written after the serial's rule, so it won: an InnoView dragged on the
+# Displays page went back to a 4K mode its shared link could not carry, and the
+# screen went dark. A connector entry for a socket whose display now has an
+# identity of its own is dropped, not re-keyed — what it holds was chosen for
+# the screen as it was then, and the serial's own entry is the current choice.
+# Runs only on a write: the state read is parallel and a write there races.
+monitor_dedupe() {
+  local live map
+  live=$(monitor_live)
+  map=$(jq -c 'map(select(.key != .name)) | map({ (.name): .key }) | add // {}' <<<"$live")
+  [[ -z $map || $map == "{}" ]] && return 0
+  jq -e --argjson map "$map" \
+    '(.monitors // {}) | keys | any(. as $k | $map | has($k))' <<<"$(read_store)" >/dev/null \
+    || return 0
+  edit_store '
+    .monitors = ((.monitors // {}) | with_entries(select(.key as $k | $map | has($k) | not)))
+    | if .written then
+        .written |= with_entries(select(
+          (.key | startswith("monitor:")) as $mon
+          | (.key | ltrimstr("monitor:") | split(":") | .[0]) as $c
+          | ($mon and ($map | has($c))) | not))
+      else . end' --argjson map "$map"
+}
+
+monitor_set_inner() {
   local name=$1 field=$2 value=$3 json
   [[ -n $name ]] || die "no display given"
   monitor_migrate
+  monitor_dedupe
   # Whatever the caller named the display, the store speaks keys: a rule filed
   # under DP-2 would be handed to the next screen in that socket.
   name=$(monitor_key "$name")
+  # The scale of a display that is on changes the whole arrangement, and is
+  # written as one change to it. One that is unplugged or off only has a rule.
+  [[ $field == scale ]] && monitor_scale "$name" "$value" && return 0
 
   case $field in
     mode)
@@ -497,8 +555,137 @@ monitor_set() {
            --arg n "$name" --argjson s "$applied"
   fi
 
+  # A mode can be refused the same way, and more quietly: a display behind a
+  # USB4 dock shares the link's bandwidth, the atomic commit for a refresh the
+  # link cannot carry fails, and Hyprland falls back to one that fits. The
+  # rule then asked for 200 Hz on a screen running 100, and the page said 200.
+  if [[ $field == mode && $value != preferred ]]; then
+    local took
+    took=$(monitor_find "$name" \
+      | jq -r 'if (. == null or .disabled or .mode == "preferred") then empty else .mode end')
+    [[ -n $took && $took != "$value" ]] \
+      && edit_store '.monitors = ((.monitors // {}) | .[$n] = (.[$n] + { mode: $m }))' \
+           --arg n "$name" --arg m "$took"
+  fi
+
   [[ $field == scale ]] && monitor_is_internal "$name" \
     && monitor_lua_scale "$name" "$(monitor_settings "$name" | jq -r '.scale')"
+  [[ $field == position ]] && monitor_is_internal "$name" \
+    && monitor_lua_position "$name" "$value"
+  return 0
+}
+
+# A new scale changes how much room a display takes, so the neighbours move
+# with it: whatever is attached past its right or bottom edge shifts by exactly
+# the difference, so displays that touched still touch and an arrangement
+# someone dragged into place keeps its shape. Only what is attached moves — a
+# display past the edge sharing some of its height (for a change in width) or
+# width (for a change in height), and whatever is attached to that in turn.
+#
+# The halves of a twin-panel monitor (one description between them, see
+# monitor_live) take the scale together: halves at different scales are
+# different widths, and the pointer crossing between them lands somewhere the
+# eye does not expect. They are resized in reading order, each seeing the
+# other's new size, or a laptop beside the column was counted as hanging below
+# the top half and moved up.
+#
+# All of it is worked out first — with the rounding Hyprland applies to a scale
+# the mode cannot divide into whole pixels — and written as one change, then
+# applied with one reload. Written a display at a time, every save reloaded a
+# half-moved arrangement, and Hyprland put up an overlap warning for each.
+#
+# Returns 1 for a display that is not on, which has no arrangement to keep.
+monitor_scale() {
+  local name=$1 value=$2 live found plan keys now k applied want
+  [[ $value =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "'$value' is not a scale"
+  live=$(monitor_live)
+  found=$(monitor_find "$name" "$live")
+  [[ $found != null ]] || return 1
+  jq -e '.disabled' <<<"$found" >/dev/null && return 1
+
+  plan=$(jq -c -n --argjson live "$live" --argjson me "$found" --argjson v "$value" '
+    def gcd($a; $b): if $b == 0 then $a else gcd($b; $a % $b) end;
+    def clean($s; $w; $h):
+      gcd($w * 120; $h * 120) as $g
+      | ([($s * 120 | round), $g] | min) as $u
+      | ($u | until($g % . == 0; . + 1)) / 120;
+    def rect($m; $s): (if ($m.transform % 2) == 1 then [$m.height, $m.width] else [$m.width, $m.height] end)
+                      | map(. / $s | floor) | { key: $m.key, x: $m.x, y: $m.y, w: .[0], h: .[1] };
+    def right_of: .[1].x >= .[0].x + .[0].w
+                  and .[1].y < .[0].y + .[0].h and .[0].y < .[1].y + .[1].h;
+    def below:    .[1].y >= .[0].y + .[0].h
+                  and .[1].x < .[0].x + .[0].w and .[0].x < .[1].x + .[1].w;
+    def attached($from; $rest; f):
+      [ $rest[] as $c | select(any($from[]; [., $c] | f)) | $c ] as $new
+      | if ($new | length) == 0 then []
+        else ($new | map(.key)) as $nk
+          | $new + attached($new; [ $rest[] | select(.key as $k | $nk | index($k) | not) ]; f)
+        end;
+    [ $live[] | select(.disabled | not) ] as $on
+    | ([ $on[] | select(.key == $me.key
+                        or ($me.description != "" and .description == $me.description)) ]
+       | sort_by(.y, .x)) as $group
+    | reduce $group[] as $g (
+        { rects: ($on | map({ (.key): rect(.; .scale) }) | add), scales: {} };
+        clean($v; $g.width; $g.height) as $s
+        | .rects[$g.key] as $old
+        | ($old + (rect($g; $s) | { w, h })) as $new
+        | ($new.w - $old.w) as $dw | ($new.h - $old.h) as $dh
+        | [ .rects[] | select(.key != $g.key) ] as $others
+        | (if $dw != 0 then attached([$old]; $others; right_of) | map(.key) else [] end) as $sx
+        | (if $dh != 0 then attached([$old]; $others; below) | map(.key) else [] end) as $sy
+        | .rects[$g.key] = $new
+        | .rects |= with_entries(.value |= (.key as $rk
+            | .x += (if ($sx | index($rk)) then $dw else 0 end)
+            | .y += (if ($sy | index($rk)) then $dh else 0 end)))
+        | .scales[$g.key] = $s )
+    | { scales,
+        positions: ([ $on[] as $m | .rects[$m.key] | select(.x != $m.x or .y != $m.y)
+                      | { (.key): "\(.x)x\(.y)" } ] | add // {}) }')
+  [[ -n $plan ]] || die "could not work out the new arrangement"
+
+  # A rule replaces Omarchy'"'"'s whole, so each one written is filled in with
+  # what the display is doing now (see monitor_in_force).
+  keys=$(jq -r '(.scales + .positions) | keys[]' <<<"$plan")
+  now='{}'
+  while read -r k; do
+    [[ -n $k ]] || continue
+    now=$(jq -c --arg k "$k" --argjson v "$(monitor_in_force "$k")" '.[$k] = $v' <<<"$now")
+  done <<<"$keys"
+
+  # Two files change — ours, and monitors.lua for the laptop panel — and each
+  # write would reload on its own, the first against a half-written pair. The
+  # clamshell watcher, finding the panel at a scale monitors.lua did not say,
+  # put it back at the position that file gave, on top of its neighbour. So
+  # autoreload is held while both are written and the one reload at the end
+  # applies them together (and, reading the config, puts autoreload back).
+  hyprctl eval 'hl.config({ misc = { disable_autoreload = true } })' >/dev/null 2>&1 || true
+  edit_store '.monitors = ((.monitors // {})
+    | reduce ($plan.scales | to_entries[]) as $e (.;
+        .[$e.key] = ($now[$e.key] + (.[$e.key] // {}) + { scale: $e.value }))
+    | reduce ($plan.positions | to_entries[]) as $e (.;
+        .[$e.key] = ($now[$e.key] + (.[$e.key] // {}) + { position: $e.value })))' \
+    --argjson plan "$plan" --argjson now "$now"
+  while read -r k; do
+    [[ -n $k ]] && monitor_is_internal "$k" || continue
+    jq -e --arg k "$k" '.scales | has($k)' <<<"$plan" >/dev/null \
+      && monitor_lua_scale "$k" "$(jq -r --arg k "$k" '.scales[$k]' <<<"$plan")"
+    jq -e --arg k "$k" '.positions | has($k)' <<<"$plan" >/dev/null \
+      && monitor_lua_position "$k" "$(jq -r --arg k "$k" '.positions[$k]' <<<"$plan")"
+  done <<<"$keys"
+  hyprctl reload >/dev/null 2>&1 || true
+
+  # What took, not what was asked for — the same as any other scale here.
+  live=$(monitor_live)
+  while IFS=$'\t' read -r k want; do
+    [[ -n $k ]] || continue
+    applied=$(monitor_find "$k" "$live" \
+      | jq -r 'if (. == null or .disabled) then empty else (.scale | tostring) end')
+    [[ -n $applied && $applied != "$want" ]] || continue
+    edit_store '.monitors = ((.monitors // {}) | .[$n] = (.[$n] + { scale: $s }))' \
+      --arg n "$k" --argjson s "$applied"
+    monitor_is_internal "$k" && monitor_lua_scale "$k" "$applied"
+  done < <(jq -r '.scales | to_entries[] | "\(.key)\t\(.value)"' <<<"$plan")
   return 0
 }
 
@@ -542,8 +729,9 @@ monitor_last_one_on() {
 # a monitor rule is an override like a Hyprland key, and one left behind saying
 # what the display already does would go on overriding a mode their config —
 # or the display's own EDID — changes later.
-monitor_unset() {
+monitor_unset_inner() {
   local name=$1 field=$2 now
+  monitor_dedupe
   name=$(monitor_key "$name")
   # What is left has to be a whole rule, and in one write: Hyprland reloads a
   # config file the moment it changes, so a partial rule on disk is applied
@@ -723,9 +911,41 @@ monitor_lua_scale() {
   fi
 }
 
+# The clamshell watcher re-applies the panel with the position monitors.lua
+# gives as well as its scale, whenever it finds the scale off. A panel dragged
+# here and left at an older position there was put back on top of whatever now
+# sits at that spot. So the position follows the scale into the panel's own
+# rule — replaced where it stands, and only in a rule that is already there:
+# with none, the watcher reads "auto", which places it beside the others.
+monitor_lua_position() {
+  local name=$1 value=$2 file="$HYPR_DIR/monitors.lua" previous next output
+  [[ -f $file ]] || return 0
+  [[ $value == auto || $value =~ ^-?[0-9]+x-?[0-9]+$ ]] || return 0
+  output=$(monitor_output_name "$name")
+  [[ -n $output ]] || output=$name
+  [[ $output =~ $MONITOR_NAME_RE ]] || return 0
+
+  previous=$(read_file "$file")
+  local pattern="output[ \t]*=[ \t]*\"$output\""
+  next=$(awk -v value="$value" -v pattern="$pattern" '
+    /^[ \t]*--/ { print; next }
+    $0 ~ /hl\.monitor/ && $0 ~ pattern && $0 ~ /position[ \t]*=/ {
+      sub(/position[ \t]*=[ \t]*"[^"]*"/, "position = \"" value "\"")
+    }
+    { print }' <<<"$previous")
+
+  [[ -n $next && $next != "$previous" ]] || return 0
+  backup_once "$file" || return 1
+  write_file "$file" <<<"$next" || return 1
+  if ! luac -p "$file" >/dev/null 2>&1; then
+    write_file "$file" <<<"$previous"
+    die "the edit to monitors.lua would not compile; nothing was changed"
+  fi
+}
+
 # Handing a display back: our rule goes, and the reload is what makes their
 # config — or the display's own preferred mode — take effect again.
-monitor_forget() {
+monitor_forget_inner() {
   local name=$1 ours original
   [[ -n $name ]] || die "no display given"
   # Only a key that is actually in the store is resolved: forgetting must be
@@ -852,3 +1072,86 @@ monitor_cmd() {
     *) die "usage: omacontrol display state|brightness [<display> <percent>]" ;;
   esac
 }
+
+# ------------------------------------------- local patch 2026-12-14: one truth
+#
+# Omarchy 4.6 keeps its own store of each monitor's mode, position, scale and
+# rotation (~/.local/state/omarchy/monitors/settings), written by the bar's
+# monitor panel and applied by connector name on every config load, after our
+# desc: rules. Two stores meant each side undid the other: a rotation set here
+# was dropped on the next reload, and a scale set in the bar wrote a
+# connector rule that knew nothing of the rotation set here.
+#
+# So every write here is three steps. What the displays are doing now is taken
+# into our store first (the bar may have changed it since). Omarchy's saved
+# lines for the displays we hold are dropped, so the reloads inside the write
+# see only our rules. And when the write is done, our values are saved back
+# into Omarchy's store, so the next load of either says the same thing.
+OMARCHY_MONITOR_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/settings"
+
+# connector<TAB>key for every display that is on and that our store holds.
+monitor_bridge_displays() {
+  jq -r --argjson stored "$(jq -c '.monitors // {}' <<<"$(read_store)")" '
+    .[] | select(.disabled | not) | select(.mirror == "")
+    | select(.key as $k | $stored | has($k))
+    | select(($stored[.key].disabled // false) != true)
+    | "\(.name)\t\(.key)"' <<<"$(monitor_live)"
+}
+
+monitor_sync_from_live() {
+  note_store '
+    .monitors = ((.monitors // {}) as $m
+      | reduce ($live[] | select(.disabled | not) | select(.key as $k | $m | has($k))) as $d ($m;
+          .[$d.key] |= (. + { scale: $d.scale, transform: $d.transform }
+            + (if $d.mode != "preferred" then { mode: $d.mode } else {} end)
+            + (if has("position") then { position: "\($d.x)x\($d.y)" } else {} end))))' \
+    --argjson live "$(monitor_live)"
+}
+
+monitor_omarchy_forget() {
+  [[ -f $OMARCHY_MONITOR_STATE ]] || return 0
+  command -v omarchy-hyprland-monitor-identity >/dev/null 2>&1 || return 0
+  local output key identity tmp
+  while IFS=$'\t' read -r output key; do
+    [[ -n $output ]] || continue
+    identity=$(omarchy-hyprland-monitor-identity "$output" 2>/dev/null)
+    [[ -n $identity ]] || continue
+    tmp=$(mktemp "$OMARCHY_MONITOR_STATE.XXXXXX") || return 0
+    awk -F'\t' -v identity="$identity" '$NF != identity' "$OMARCHY_MONITOR_STATE" >"$tmp" \
+      && mv "$tmp" "$OMARCHY_MONITOR_STATE"
+  done < <(monitor_bridge_displays)
+}
+
+monitor_omarchy_persist() {
+  command -v omarchy-hyprland-monitor-persist >/dev/null 2>&1 || return 0
+  local output key s scale mode position transform live
+  live=$(monitor_live)
+  while IFS=$'\t' read -r output key; do
+    [[ -n $output ]] || continue
+    s=$(monitor_settings "$key")
+    scale=$(jq -r --argjson s "$s" '$s.scale // .scale // empty' <<<"$(monitor_find "$key" "$live")")
+    mode=$(jq -r '.mode // "" | sub("\\.00$"; "")' <<<"$s")
+    [[ $mode =~ ^[0-9]+x[0-9]+(@[0-9.]+)?$ ]] || mode=""
+    position=$(jq -r '.position // ""' <<<"$s")
+    [[ $position =~ ^-?[0-9]+x-?[0-9]+$ ]] \
+      || position=$(jq -r '"\(.x)x\(.y)"' <<<"$(monitor_find "$key" "$live")")
+    transform=$(jq -r '.transform // 0' <<<"$s")
+    [[ -n $scale ]] || continue
+    omarchy-hyprland-monitor-persist "$output" "$scale" "$mode" "$position" "$transform" \
+      >/dev/null 2>&1 || true
+  done < <(monitor_bridge_displays)
+}
+
+monitor_bridged() {
+  monitor_sync_from_live
+  monitor_omarchy_forget
+  "$@"
+  local status=$?
+  sleep 0.5
+  monitor_omarchy_persist
+  return $status
+}
+
+monitor_set()    { monitor_bridged monitor_set_inner "$@"; }
+monitor_unset()  { monitor_bridged monitor_unset_inner "$@"; }
+monitor_forget() { monitor_bridged monitor_forget_inner "$@"; }

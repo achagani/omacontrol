@@ -321,7 +321,14 @@ render_managed_lua() {
     while read -r display; do
       [[ -n $display ]] || continue
       monitor_lua_block "$display" "$(jq -c --arg n "$display" '.monitors[$n]' <<<"$store")"
-    done < <(jq -r '(.monitors // {}) | to_entries[] | select(.value != {}) | .key' <<<"$store")
+    # Connector rules first, description rules after. Hyprland takes the last
+    # rule that matches a display, so a rule naming the screen itself always
+    # beats one naming whatever socket it happens to be in. A connector rule
+    # left over from a session where the screen could not be told apart (two
+    # panels sharing one EDID) then cannot override the screen's own settings.
+    done < <(jq -r '(.monitors // {}) | to_entries
+      | map(select(.value != {}))
+      | sort_by(.key | startswith("desc:"))[] | .key' <<<"$store")
   }
 }
 
